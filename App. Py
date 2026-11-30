@@ -7,7 +7,8 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "change-this-secret-key")
 PASSWORD = os.environ.get("APP_PASSWORD", "1234")
 
-socketio = SocketIO(app, cors_allowed_origins="*")
+socketio = SocketIO(app, async_mode="threading", cors_allowed_origins="*")
+
 
 # लाइव डेटा मेमोरी में (सर्वर रीस्टार्ट होने पर रीसेट हो सकता है)
 latest_secret_link = ""
