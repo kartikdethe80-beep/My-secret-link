@@ -1,0 +1,36 @@
+import os
+from flask import Flask, request, redirect, session
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "k9f8a7s6d5f4g3h2j1k0l9p8o7i6u5y4")
+PASSWORD = os.environ.get("APP_PASSWORD", "123456")
+
+LOGIN_HTML = """
+<h2>Login</h2>
+<form method="POST">
+  <input type="password" name="pass" placeholder="Password daalein" required>
+  <button type="submit">Login</button>
+</form>
+"""
+
+@app.route("/", methods=["GET", "POST"])
+def home():
+    if request.method == "POST":
+        if request.form.get("pass") == PASSWORD:
+            session["logged_in"] = True
+            return redirect("/")
+        return "Galat password! <a href='/'>Dobara koshish karein</a>"
+
+    if not session.get("logged_in"):
+        return LOGIN_HTML
+
+    return "<h1>Swagat hai! Link 24/7 chal raha hai.</h1><a href='/logout'>Logout</a>"
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect("/")
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port)
