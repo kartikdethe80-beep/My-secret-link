@@ -34,7 +34,7 @@ LOCKOUT_SECONDS = 120
 
 socketio = SocketIO(app, async_mode="threading", cors_allowed_origins="*")
 
-# {username: {"login_time": "HH:MM:SS", "role": "admin"|"user", "sockets": set()}}
+# {username: {"login_time": "HH:MM AM/PM", "role": "admin"|"user", "sockets": set()}}
 online_users = {}
 # {ip_or_user: {"count": int, "locked_until": float}}
 failed_login_tracker = {}
@@ -768,9 +768,9 @@ DASHBOARD_HTML = """
   <div class="wa-chat-shell">
     <div class="wa-header">
       <div class="wa-header-left">
-        <div class="wa-avatar" id="waRoomAvatar">C</div>
+        <div class="wa-avatar" id="waRoomAvatar">U</div>
         <div>
-          <div class="wa-title">Secret Chat Room</div>
+          <div class="wa-title" id="waRoomTitle">User Chat</div>
           <div class="wa-sub" id="waRoomSub">Online users load ho rahe hain...</div>
         </div>
       </div>
@@ -1072,13 +1072,12 @@ DASHBOARD_HTML = """
       const bubble = document.createElement("div");
       bubble.className = "bubble";
 
-      if (!isMine) {
-        const nameEl = document.createElement("span");
-        nameEl.className = "sender-name";
-        nameEl.style.color = color;
-        nameEl.textContent = sender;
-        bubble.appendChild(nameEl);
-      }
+      // Har message par bhejne wale user ka naam saaf dikhega
+      const nameEl = document.createElement("span");
+      nameEl.className = "sender-name";
+      nameEl.style.color = color;
+      nameEl.textContent = isMine ? `You (${sender})` : sender;
+      bubble.appendChild(nameEl);
 
       const metaSpan = document.createElement("span");
       metaSpan.className = "meta-inline";
@@ -1199,9 +1198,11 @@ DASHBOARD_HTML = """
       currentUser = data.current_user || "";
       currentRole = data.role || "user";
       document.getElementById("meInfo").textContent =
-        `${currentUser} (${currentRole.toUpperCase()})`;
+        `User: ${currentUser} (${currentRole.toUpperCase()})`;
       document.getElementById("waRoomAvatar").textContent =
-        (currentUser || "C").charAt(0).toUpperCase();
+        (currentUser || "U").charAt(0).toUpperCase();
+      document.getElementById("waRoomTitle").textContent =
+        currentUser ? `${currentUser} • Secret Chat` : "User Chat";
 
       if (currentRole === "admin") {
         document.getElementById("adminLinkControls").style.display = "block";
