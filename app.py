@@ -4,14 +4,17 @@ import json
 import os
 import sqlite3
 import time
+import uuid
 from datetime import datetime
-from flask import Flask, request, redirect, session, Response
+from flask import Flask, request, redirect, session, Response, send_from_directory
 from flask_socketio import SocketIO, emit, disconnect
+from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "change-this-secret-key")
+app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024  # अधिकतम 25 MB तक फोटो/वीडियो
 
-DEFAULT_USER_PASSWORD = os.environ.get("APP_PASSWORD", "kartik@143#123")
+DEFAULT_USER_PASSWORD = os.environ.get("APP_PASSWORD", "1234")
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "Admin")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
 
@@ -20,6 +23,12 @@ ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
 CUSTOM_USER_PASSWORDS = {}
 
 DB_FILE = os.environ.get("DB_FILE", "secret_link.db")
+UPLOAD_FOLDER = os.environ.get("UPLOAD_FOLDER", "uploads")
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+ALLOWED_IMAGE_EXTS = {"png", "jpg", "jpeg", "gif", "webp"}
+ALLOWED_VIDEO_EXTS = {"mp4", "webm", "ogg", "mov"}
+
 MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_SECONDS = 120
 
@@ -33,7 +42,7 @@ chat_locked = False
 
 
 def now_str():
-    return datetime.now().strftime("%H:%M:%S")
+    return datetime.now().strftime("%I:%M %p").lower()
 
 
 def get_db():
@@ -66,11 +75,19 @@ def init_db():
             sender TEXT,
             color TEXT,
             text TEXT NOT NULL,
+            media_url TEXT,
+            media_kind TEXT,
             time_str TEXT NOT NULL,
             edited INTEGER NOT NULL DEFAULT 0,
             reactions_json TEXT NOT NULL DEFAULT '{}'
         )
     """)
+    cols = {r["name"] for r in cur.execute("PRAGMA table_info(messages)").fetchall()}
+    if "media_url" not in cols:
+        cur.execute("ALTER TABLE messages ADD COLUMN media_url TEXT")
+    if "media_kind" not in cols:
+        cur.execute("ALTER TABLE messages ADD COLUMN media_kind TEXT")
+
     cur.execute("INSERT OR IGNORE INTO state_kv (k, v) VALUES ('secret_link', '')")
     conn.commit()
     conn.close()
@@ -134,6 +151,8 @@ def row_to_message(r):
         "sender": r["sender"],
         "color": r["color"],
         "text": r["text"],
+        "media_url": r["media_url"],
+        "media_kind": r["media_kind"],
         "time": r["time_str"],
         "edited": bool(r["edited"]),
         "reactions": reactions,
@@ -144,7 +163,7 @@ def fetch_messages(limit=150):
     conn = get_db()
     rows = conn.execute(
         """
-        SELECT id, msg_type, sender, color, text, time_str, edited, reactions_json
+        SELECT id, msg_type, sender, color, text, media_url, media_kind, time_str, edited, reactions_json
         FROM (SELECT * FROM messages ORDER BY id DESC LIMIT ?)
         ORDER BY id ASC
         """,
@@ -154,16 +173,16 @@ def fetch_messages(limit=150):
     return [row_to_message(r) for r in rows]
 
 
-def insert_message(msg_type, text, sender=None, color=None):
+def insert_message(msg_type, text, sender=None, color=None, media_url=None, media_kind=None):
     t_str = now_str()
     conn = get_db()
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO messages (msg_type, sender, color, text, time_str, edited, reactions_json)
-        VALUES (?, ?, ?, ?, ?, 0, '{}')
+        INSERT INTO messages (msg_type, sender, color, text, media_url, media_kind, time_str, edited, reactions_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, '{}')
         """,
-        (msg_type, sender, color, text, t_str),
+        (msg_type, sender, color, text, media_url, media_kind, t_str),
     )
     msg_id = cur.lastrowid
     conn.commit()
@@ -174,10 +193,24 @@ def insert_message(msg_type, text, sender=None, color=None):
         "sender": sender,
         "color": color,
         "text": text,
+        "media_url": media_url,
+        "media_kind": media_kind,
         "time": t_str,
         "edited": False,
         "reactions": {},
     }
+
+
+def delete_media_file_if_exists(media_url):
+    if not media_url or not media_url.startswith("/uploads/"):
+        return
+    fname = os.path.basename(media_url)
+    fpath = os.path.join(UPLOAD_FOLDER, fname)
+    if os.path.isfile(fpath):
+        try:
+            os.remove(fpath)
+        except Exception:
+            pass
 
 
 def push_system_message(text):
@@ -268,26 +301,29 @@ LOGIN_HTML = """
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Login - My Secret Link</title>
   <style>
-    body { font-family: Arial, sans-serif; max-width: 420px; margin: 50px auto; padding: 20px; }
-    label { display: block; margin-top: 8px; font-weight: bold; }
-    input, button { width: 100%; padding: 10px; margin: 6px 0 12px 0; box-sizing: border-box; }
-    button { cursor: pointer; font-weight: bold; }
-    .hint { background: #f4f6f8; padding: 10px; border-radius: 6px; font-size: 0.85em; color: #444; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; max-width: 420px; margin: 50px auto; padding: 20px; background: #efeae2; }
+    .card { background: #fff; border-radius: 14px; padding: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.08); }
+    label { display: block; margin-top: 8px; font-weight: bold; color: #111b21; }
+    input, button { width: 100%; padding: 11px; margin: 6px 0 12px 0; box-sizing: border-box; border-radius: 10px; border: 1px solid #d1d7db; font-size: 15px; }
+    button { cursor: pointer; font-weight: bold; background: #008069; color: #fff; border: none; }
+    .hint { background: #f0f2f5; padding: 10px; border-radius: 10px; font-size: 0.85em; color: #54656f; }
   </style>
 </head>
 <body>
-  <h2>Login</h2>
-  <form method="POST">
-    <label for="username">Username (Naam ya 1, 2, Admin)</label>
-    <input id="username" type="text" name="username" placeholder="Apna username likhein" required>
+  <div class="card">
+    <h2 style="margin-top:0; color:#008069;">Login</h2>
+    <form method="POST">
+      <label for="username">Username (Naam ya 1, 2, Admin)</label>
+      <input id="username" type="text" name="username" placeholder="Apna username likhein" required>
 
-    <label for="pass">Password</label>
-    <input id="pass" type="password" name="pass" placeholder="Password likhein" required>
+      <label for="pass">Password</label>
+      <input id="pass" type="password" name="pass" placeholder="Password likhein" required>
 
-    <button type="submit">Login</button>
-  </form>
-  <div class="hint">
-    Normal user default password: <strong>1234</strong> | Admin username: <strong>Admin</strong>
+      <button type="submit">Login</button>
+    </form>
+    <div class="hint">
+      Normal user default password: <strong>1234</strong> | Admin username: <strong>Admin</strong>
+    </div>
   </div>
 </body>
 </html>
@@ -301,80 +337,497 @@ DASHBOARD_HTML = """
   <title>My Secret Link - Live</title>
   <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
   <style>
-    body { font-family: Arial, sans-serif; max-width: 820px; margin: 20px auto; padding: 15px; }
-    .topbar { display:flex; justify-content:space-between; align-items:center; gap: 10px; flex-wrap: wrap; }
-    .box { border: 1px solid #ddd; border-radius: 8px; padding: 12px; margin-bottom: 16px; }
-    #chatBox { height: 270px; overflow-y: auto; border: 1px solid #eee; padding: 8px; margin-bottom: 8px; background: #fafafa; position: relative; }
-    .msg { margin: 7px 0; padding: 6px 8px; border-radius: 6px; background: #fff; border: 1px solid #f0f0f0; }
-    .msg-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .msg-actions { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
-    .sys { color: #555; font-style: italic; font-size: 0.9em; background: transparent; border: none; padding: 2px 0; }
-    input[type="text"] { padding: 8px; }
-    button { padding: 7px 11px; cursor: pointer; }
-    .mini-btn { padding: 2px 6px; font-size: 0.78em; }
-    #typing { color: #0066cc; font-size: 0.85em; min-height: 18px; margin-bottom: 6px; }
-    .badge { display: inline-block; background: #eef4ff; border: 1px solid #bcd0ff; padding: 4px 8px; border-radius: 6px; margin: 3px; font-size: 0.9em; }
+    :root {
+      --wa-teal: #008069;
+      --wa-teal-dark: #005c4b;
+      --wa-bg: #efeae2;
+      --wa-out: #d9fdd3;
+      --wa-in: #ffffff;
+      --wa-sys: #e9edef;
+      --wa-bar: #f0f2f5;
+      --wa-text: #111b21;
+      --wa-subtext: #667781;
+      --wa-border: #d1d7db;
+      --wa-dot: rgba(17, 27, 33, 0.055);
+    }
+    body.dark-mode {
+      --wa-teal: #202c33;
+      --wa-teal-dark: #111b21;
+      --wa-bg: #0b141a;
+      --wa-out: #005c4b;
+      --wa-in: #202c33;
+      --wa-sys: #182229;
+      --wa-bar: #202c33;
+      --wa-text: #e9edef;
+      --wa-subtext: #8696a0;
+      --wa-border: #2a3942;
+      --wa-dot: rgba(233, 237, 239, 0.035);
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      max-width: 900px;
+      margin: 14px auto;
+      padding: 10px;
+      background: #f0f2f5;
+      color: var(--wa-text);
+      transition: background 0.2s, color 0.2s;
+    }
+    body.dark-mode { background: #0a1014; }
+
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      background: #fff;
+      padding: 10px 14px;
+      border-radius: 12px;
+      border: 1px solid #e2e8f0;
+    }
+    body.dark-mode .topbar { background: #111b21; border-color: var(--wa-border); }
+    .topbar a { color: inherit; text-decoration: none; font-weight: 600; }
+
+    .box {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 12px;
+      padding: 12px 14px;
+      margin-top: 10px;
+    }
+    body.dark-mode .box { background: #111b21; border-color: var(--wa-border); }
+
+    input[type="text"] {
+      padding: 8px 12px;
+      border: 1px solid var(--wa-border);
+      border-radius: 8px;
+      background: #fff;
+      color: #111b21;
+    }
+    body.dark-mode input[type="text"] { background: #2a3942; color: #e9edef; }
+
+    button {
+      padding: 7px 12px;
+      cursor: pointer;
+      border-radius: 8px;
+      border: 1px solid var(--wa-border);
+      background: #fff;
+      color: #111b21;
+    }
+    body.dark-mode button { background: #202c33; color: #e9edef; }
+
+    .mini-btn { padding: 2px 7px; font-size: 0.76em; border-radius: 999px; background: rgba(255,255,255,0.82); color: #111b21; }
+    body.dark-mode .mini-btn { background: rgba(11, 20, 26, 0.65); color: #e9edef; border-color: #3b4a54; }
+
+    .badge { display: inline-block; background: #eef4ff; border: 1px solid #bcd0ff; padding: 4px 9px; border-radius: 999px; margin: 3px; font-size: 0.88em; }
+    body.dark-mode .badge { background: #182229; border-color: #2a3942; }
+
     .blurred { filter: blur(7px); user-select: none; }
-    .history-list { margin: 8px 0 0 0; padding-left: 18px; font-size: 0.9em; color: #444; }
-    .muted { color: #666; font-size: 0.88em; }
-    .alert-bar { background: #fff3cd; border: 1px solid #ffc107; padding: 6px 10px; border-radius: 6px; margin-bottom: 8px; font-size: 0.88em; display: none; cursor: pointer; }
-    .lock-banner { background: #fee2e2; border: 1px solid #fca5a5; color: #991b1b; padding: 6px 10px; border-radius: 6px; margin-bottom: 8px; font-size: 0.88em; display: none; }
+    .history-list { margin: 8px 0 0 0; padding-left: 18px; font-size: 0.88em; color: var(--wa-subtext); }
+    .muted { color: var(--wa-subtext); font-size: 0.85em; }
+
+    /* WhatsApp Chat Shell */
+    .wa-chat-shell {
+      margin-top: 10px;
+      border-radius: 16px;
+      overflow: hidden;
+      border: 1px solid var(--wa-border);
+      background: var(--wa-bg);
+      box-shadow: 0 3px 12px rgba(11, 20, 26, 0.08);
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+    .wa-header {
+      background: var(--wa-teal);
+      color: #fff;
+      padding: 10px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .wa-header-left { display: flex; align-items: center; gap: 10px; }
+    .wa-avatar {
+      width: 40px;
+      height: 40px;
+      border-radius: 999px;
+      background: #dfe5e7;
+      color: #111b21;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 16px;
+      flex-shrink: 0;
+    }
+    .wa-title { margin: 0; font-size: 16px; font-weight: 600; }
+    .wa-sub { font-size: 12px; opacity: 0.92; }
+    .wa-header-actions button {
+      background: rgba(255,255,255,0.16);
+      color: #fff;
+      border: 1px solid rgba(255,255,255,0.28);
+      padding: 5px 9px;
+      font-size: 12px;
+    }
+
+    .lock-banner { background: #fee2e2; border-bottom: 1px solid #fca5a5; color: #991b1b; padding: 7px 12px; font-size: 0.86em; display: none; }
+    .alert-bar { background: #fff3cd; border-bottom: 1px solid #ffc107; color: #332701; padding: 7px 12px; font-size: 0.86em; display: none; cursor: pointer; }
+
+    .wa-body-wrap { position: relative; }
+
+    #chatBox {
+      height: 500px;
+      max-height: 72vh;
+      overflow-y: auto;
+      padding: 14px 12px 20px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      background-color: var(--wa-bg);
+      background-image:
+        radial-gradient(var(--wa-dot) 1px, transparent 0),
+        radial-gradient(var(--wa-dot) 1px, transparent 0);
+      background-size: 26px 26px;
+      background-position: 0 0, 13px 13px;
+    }
+
+    .scroll-down-fab {
+      display: none;
+      position: absolute;
+      right: 14px;
+      bottom: 12px;
+      width: 36px;
+      height: 36px;
+      border-radius: 999px;
+      background: var(--wa-bar);
+      color: var(--wa-subtext);
+      border: 1px solid var(--wa-border);
+      box-shadow: 0 2px 6px rgba(0,0,0,0.18);
+      font-weight: 700;
+      z-index: 5;
+    }
+    .scroll-down-fab.show { display: inline-flex; align-items: center; justify-content: center; }
+
+    .sys-wrap {
+      align-self: center;
+      max-width: 85%;
+      background: var(--wa-sys);
+      color: var(--wa-subtext);
+      font-size: 12px;
+      padding: 5px 11px;
+      border-radius: 8px;
+      box-shadow: 0 1px 1px rgba(0,0,0,0.06);
+      text-align: center;
+    }
+
+    .bubble-row {
+      display: flex;
+      flex-direction: column;
+      max-width: 78%;
+    }
+    .bubble-row.incoming { align-self: flex-start; }
+    .bubble-row.outgoing { align-self: flex-end; }
+
+    .bubble {
+      position: relative;
+      padding: 7px 10px 6px 10px;
+      border-radius: 10px;
+      box-shadow: 0 1px 1.5px rgba(11, 20, 26, 0.16);
+      word-break: break-word;
+    }
+    .bubble-row.incoming .bubble {
+      background: var(--wa-in);
+      border-top-left-radius: 2px;
+    }
+    .bubble-row.outgoing .bubble {
+      background: var(--wa-out);
+      border-top-right-radius: 2px;
+    }
+
+    .sender-name {
+      font-size: 12.5px;
+      font-weight: 700;
+      margin-bottom: 2px;
+      display: block;
+    }
+    .msg-content {
+      font-size: 14.5px;
+      line-height: 1.38;
+      color: var(--wa-text);
+    }
+    .meta-inline {
+      float: right;
+      margin-left: 10px;
+      margin-top: 3px;
+      font-size: 11px;
+      color: var(--wa-subtext);
+      white-space: nowrap;
+    }
+    .wa-ticks { color: #53bdeb; font-weight: 700; margin-left: 2px; }
+
+    .media-wrap { margin-top: 6px; }
+    .chat-img { max-width: 310px; max-height: 250px; border-radius: 8px; display: block; cursor: zoom-in; }
+    .chat-vid { max-width: 340px; max-height: 250px; border-radius: 8px; display: block; }
+
+    .msg-actions {
+      display: flex;
+      gap: 4px;
+      align-items: center;
+      flex-wrap: wrap;
+      margin-top: 4px;
+      padding: 0 2px;
+    }
+
+    #typing {
+      color: #00a884;
+      font-size: 12.5px;
+      font-weight: 600;
+      min-height: 18px;
+      padding: 0 14px 4px 14px;
+      background: var(--wa-bg);
+    }
+
+    /* Send Photo / Video Preview Strip */
+    .media-preview-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      background: var(--wa-bar);
+      border-top: 1px solid var(--wa-border);
+    }
+    .media-preview-bar.open { display: flex; }
+    .preview-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .preview-thumb-img { width: 54px; height: 54px; object-fit: cover; border-radius: 8px; border: 1px solid var(--wa-border); }
+    .preview-thumb-vid { width: 78px; height: 54px; object-fit: cover; border-radius: 8px; border: 1px solid var(--wa-border); }
+    .preview-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cancel-preview-btn {
+      width: 30px;
+      height: 30px;
+      border-radius: 999px;
+      border: 1px solid var(--wa-border);
+      background: rgba(0,0,0,0.08);
+      color: var(--wa-text);
+      font-size: 16px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .emoji-bar {
+      display: none;
+      gap: 8px;
+      padding: 6px 12px;
+      background: var(--wa-bar);
+      border-top: 1px solid var(--wa-border);
+      flex-wrap: wrap;
+    }
+    .emoji-bar.open { display: flex; }
+    .emoji-pick {
+      border: none;
+      background: transparent;
+      font-size: 20px;
+      padding: 2px 6px;
+      cursor: pointer;
+    }
+
+    .wa-input-bar {
+      background: var(--wa-bar);
+      padding: 8px 10px;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      border-top: 1px solid var(--wa-border);
+    }
+    .wa-pill {
+      flex: 1;
+      background: #fff;
+      border-radius: 24px;
+      display: flex;
+      align-items: center;
+      padding: 4px 12px;
+      gap: 6px;
+      box-shadow: 0 1px 1px rgba(0,0,0,0.04);
+    }
+    body.dark-mode .wa-pill { background: #2a3942; }
+    .wa-pill input[type="text"] {
+      border: none;
+      outline: none;
+      flex: 1;
+      padding: 6px 4px;
+      font-size: 14.5px;
+      background: transparent;
+      color: var(--wa-text);
+      min-width: 90px;
+    }
+    .icon-btn {
+      border: none;
+      background: transparent;
+      cursor: pointer;
+      font-size: 19px;
+      line-height: 1;
+      padding: 4px;
+      user-select: none;
+      color: var(--wa-subtext);
+    }
+    .wa-send-btn {
+      width: 44px;
+      height: 44px;
+      border-radius: 999px;
+      background: #00a884;
+      color: #fff;
+      border: none;
+      font-size: 17px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .wa-send-btn:hover { background: var(--wa-teal-dark); }
+
+    /* Badi Photo Viewer (Lightbox) */
+    #photoModal {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.9);
+      z-index: 9999;
+      justify-content: center;
+      align-items: center;
+      padding: 16px;
+    }
+    #photoModal.open { display: flex; }
+    #photoModalImg {
+      max-width: 94vw;
+      max-height: 88vh;
+      border-radius: 8px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.6);
+      object-fit: contain;
+    }
+    #photoModalClose {
+      position: fixed;
+      top: 16px;
+      right: 20px;
+      background: rgba(255, 255, 255, 0.18);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.35);
+      border-radius: 999px;
+      width: 40px;
+      height: 40px;
+      font-size: 22px;
+      line-height: 1;
+      cursor: pointer;
+    }
   </style>
 </head>
 <body>
   <div class="topbar">
     <div>
-      <h1 style="margin:0;">Swagat hai! Link 24/7 chal raha hai</h1>
-      <small id="meInfo">Load ho raha hai...</small>
+      <strong id="meInfo">Load ho raha hai...</strong>
     </div>
     <div>
-      <button onclick="togglePrivacy()">Hide / Blur</button>
-      <a id="exportJsonBtn" href="/export/json" style="display:none; margin-left:8px;">Export JSON</a>
-      <a id="exportTxtBtn" href="/export/txt" style="display:none; margin-left:8px;">Export TXT</a>
-      <a href="/logout" style="margin-left:8px;">Logout</a>
+      <button id="themeBtn" onclick="toggleDarkMode()" title="Dark / Light Mode">🌙 Dark</button>
+      <button onclick="togglePrivacy()" style="margin-left:6px;">Hide / Blur</button>
+      <a id="exportJsonBtn" href="/export/json" style="display:none; margin-left:10px;">JSON</a>
+      <a id="exportTxtBtn" href="/export/txt" style="display:none; margin-left:10px;">TXT</a>
+      <a href="/logout" style="margin-left:10px;">Logout</a>
     </div>
   </div>
 
-  <div class="box" style="margin-top:12px;">
-    <h3 style="margin-top:0;">Kaun-Kaun Online Hai</h3>
+  <div class="box">
+    <h3 style="margin-top:0; font-size:15px;">Kaun-Kaun Online Hai</h3>
     <div id="onlineUsersList">Abhi koi online nahi hai</div>
   </div>
 
   <div class="box">
-    <h3 style="margin-top:0;">Live Secret Link / Note (Permanent)</h3>
+    <h3 style="margin-top:0; font-size:15px;">Live Secret Link / Note (Permanent)</h3>
     <div id="adminLinkControls" style="display:none; margin-bottom:8px;">
       <input type="text" id="secretInput" placeholder="Paste secret link or note..." style="width:72%;" onkeydown="if(event.key==='Enter') updateSecretLink()">
       <button onclick="updateSecretLink()">Update Link</button>
     </div>
     <div id="privacyArea">
-      <p style="margin:6px 0;">
+      <p style="margin:4px 0;">
         <strong>Current Link/Note:</strong> <span id="secretDisplay">Koi link set nahi hai</span>
       </p>
       <div style="margin-top:6px;">
         <a id="openLinkBtn" href="#" target="_blank" rel="noopener noreferrer" style="display:none; margin-right:8px;">Open Link</a>
-        <button onclick="copySecretLink()" style="padding:4px 8px; font-size:0.85em;">Copy</button>
+        <button onclick="copySecretLink()" style="padding:4px 9px; font-size:0.85em;">Copy</button>
         <span id="copyStatus" class="muted"></span>
       </div>
     </div>
     <div id="linkHistoryBox" class="muted" style="margin-top:8px;"></div>
   </div>
 
-  <div class="box">
-    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-      <h3 style="margin:0;">Live Chat</h3>
-      <div>
-        <button id="lockChatBtn" onclick="toggleChatLock()" style="display:none; padding:4px 8px; font-size:0.85em;">Lock Chat</button>
-        <button id="clearChatBtn" onclick="clearChat()" style="display:none; padding:4px 8px; font-size:0.85em;">Clear Chat</button>
+  <!-- WhatsApp Style Chat Shell -->
+  <div class="wa-chat-shell">
+    <div class="wa-header">
+      <div class="wa-header-left">
+        <div class="wa-avatar" id="waRoomAvatar">C</div>
+        <div>
+          <div class="wa-title">Secret Chat Room</div>
+          <div class="wa-sub" id="waRoomSub">Online users load ho rahe hain...</div>
+        </div>
+      </div>
+      <div class="wa-header-actions">
+        <button id="lockChatBtn" onclick="toggleChatLock()" style="display:none;">Lock Chat</button>
+        <button id="clearChatBtn" onclick="clearChat()" style="display:none;">Clear Chat</button>
       </div>
     </div>
 
     <div id="lockBanner" class="lock-banner">Chat abhi Admin ne Lock kiya hua hai (Read-only).</div>
     <div id="unreadAlert" class="alert-bar" onclick="scrollToBottom(true)"></div>
-    <div id="chatBox" onscroll="handleChatScroll()"></div>
+
+    <div class="wa-body-wrap">
+      <div id="chatBox" onscroll="handleChatScroll()"></div>
+      <button id="scrollFab" class="scroll-down-fab" onclick="scrollToBottom(true)" title="Neeche jayein">↓</button>
+    </div>
+
     <div id="typing"></div>
 
-    <input type="text" id="msgInput" placeholder="Type a message (Enter to send)..." style="width:74%;" oninput="sendTyping()" onkeydown="if(event.key==='Enter') sendMessage()">
-    <button id="sendBtn" onclick="sendMessage()">Send</button>
+    <!-- Send Photo / Video Preview Bar -->
+    <div id="mediaPreviewBar" class="media-preview-bar">
+      <div class="preview-left">
+        <img id="previewImg" class="preview-thumb-img" src="" alt="Preview" style="display:none;">
+        <video id="previewVid" class="preview-thumb-vid" src="" style="display:none;" muted></video>
+        <span id="previewFileName" class="preview-name"></span>
+      </div>
+      <button type="button" class="cancel-preview-btn" onclick="clearSelectedMedia()" title="Cancel">×</button>
+    </div>
+
+    <div id="emojiBar" class="emoji-bar">
+      <button class="emoji-pick" onclick="insertEmoji('😊')">😊</button>
+      <button class="emoji-pick" onclick="insertEmoji('😂')">😂</button>
+      <button class="emoji-pick" onclick="insertEmoji('❤️')">❤️</button>
+      <button class="emoji-pick" onclick="insertEmoji('👍')">👍</button>
+      <button class="emoji-pick" onclick="insertEmoji('🙏')">🙏</button>
+      <button class="emoji-pick" onclick="insertEmoji('🔥')">🔥</button>
+      <button class="emoji-pick" onclick="insertEmoji('✅')">✅</button>
+    </div>
+
+    <div class="wa-input-bar">
+      <div class="wa-pill">
+        <button class="icon-btn" type="button" onclick="toggleEmojiBar()" title="Emoji">😊</button>
+        <input type="text" id="msgInput" placeholder="Message" oninput="sendTyping()" onkeydown="if(event.key==='Enter') sendMessage()">
+        <label class="icon-btn" title="Photo ya Video chunein">
+          📎
+          <input type="file" id="mediaInput" accept="image/*,video/*" style="display:none;" onchange="handleMediaSelected()">
+        </label>
+      </div>
+      <button class="wa-send-btn" id="sendBtn" onclick="sendMessage()" title="Send">➤</button>
+    </div>
+    <div id="uploadStatus" class="muted" style="padding:2px 14px 6px 14px; background:var(--wa-bar);"></div>
+  </div>
+
+  <!-- Badi Photo Viewer Modal -->
+  <div id="photoModal" onclick="if(event.target === this) closePhotoModal()">
+    <button id="photoModalClose" onclick="closePhotoModal()" title="Band karein">&times;</button>
+    <img id="photoModalImg" src="" alt="Badi photo">
   </div>
 
   <script>
@@ -389,10 +842,108 @@ DASHBOARD_HTML = """
     let currentSecretVal = "";
     let isChatLocked = false;
     let unreadCount = 0;
+    let previewObjectUrl = null;
+
+    function applyTheme(dark) {
+      document.body.classList.toggle("dark-mode", Boolean(dark));
+      const btn = document.getElementById("themeBtn");
+      if (btn) btn.textContent = dark ? "☀️ Light" : "🌙 Dark";
+      try { localStorage.setItem("waDarkMode", dark ? "1" : "0"); } catch (e) {}
+    }
+
+    function toggleDarkMode() {
+      applyTheme(!document.body.classList.contains("dark-mode"));
+    }
+
+    try {
+      if (localStorage.getItem("waDarkMode") === "1") {
+        applyTheme(true);
+      }
+    } catch (e) {}
+
+    function toggleEmojiBar() {
+      document.getElementById("emojiBar").classList.toggle("open");
+    }
+
+    function insertEmoji(em) {
+      const inp = document.getElementById("msgInput");
+      inp.value = (inp.value || "") + em;
+      inp.focus();
+      sendTyping();
+    }
+
+    function clearSelectedMedia() {
+      const fileInput = document.getElementById("mediaInput");
+      fileInput.value = "";
+      if (previewObjectUrl) {
+        URL.revokeObjectURL(previewObjectUrl);
+        previewObjectUrl = null;
+      }
+      const pImg = document.getElementById("previewImg");
+      const pVid = document.getElementById("previewVid");
+      pImg.style.display = "none";
+      pImg.src = "";
+      pVid.style.display = "none";
+      pVid.src = "";
+      document.getElementById("previewFileName").textContent = "";
+      document.getElementById("mediaPreviewBar").classList.remove("open");
+      document.getElementById("uploadStatus").textContent = "";
+    }
+
+    function handleMediaSelected() {
+      const f = document.getElementById("mediaInput").files[0];
+      if (!f) {
+        clearSelectedMedia();
+        return;
+      }
+      if (previewObjectUrl) {
+        URL.revokeObjectURL(previewObjectUrl);
+      }
+      previewObjectUrl = URL.createObjectURL(f);
+
+      const pImg = document.getElementById("previewImg");
+      const pVid = document.getElementById("previewVid");
+      pImg.style.display = "none";
+      pVid.style.display = "none";
+
+      if (f.type.startsWith("image/")) {
+        pImg.src = previewObjectUrl;
+        pImg.style.display = "block";
+      } else if (f.type.startsWith("video/")) {
+        pVid.src = previewObjectUrl;
+        pVid.style.display = "block";
+      }
+
+      document.getElementById("previewFileName").textContent = f.name;
+      document.getElementById("mediaPreviewBar").classList.add("open");
+    }
+
+    function openPhotoModal(url) {
+      const modal = document.getElementById("photoModal");
+      const img = document.getElementById("photoModalImg");
+      img.src = url;
+      modal.classList.add("open");
+    }
+
+    function closePhotoModal() {
+      const modal = document.getElementById("photoModal");
+      const img = document.getElementById("photoModalImg");
+      modal.classList.remove("open");
+      img.src = "";
+    }
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closePhotoModal();
+    });
 
     function isNearBottom() {
       const box = document.getElementById("chatBox");
-      return box.scrollHeight - box.scrollTop - box.clientHeight < 45;
+      return box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+    }
+
+    function updateScrollFab() {
+      const fab = document.getElementById("scrollFab");
+      fab.classList.toggle("show", !isNearBottom());
     }
 
     function scrollToBottom(clearUnread = false) {
@@ -402,6 +953,7 @@ DASHBOARD_HTML = """
         unreadCount = 0;
         updateUnreadUI();
       }
+      updateScrollFab();
     }
 
     function updateUnreadUI() {
@@ -417,6 +969,7 @@ DASHBOARD_HTML = """
     }
 
     function handleChatScroll() {
+      updateScrollFab();
       if (isNearBottom() && unreadCount > 0) {
         unreadCount = 0;
         updateUnreadUI();
@@ -487,14 +1040,17 @@ DASHBOARD_HTML = """
 
     function renderOnlineUsers(users) {
       const box = document.getElementById("onlineUsersList");
+      const sub = document.getElementById("waRoomSub");
       if (!users || users.length === 0) {
         box.textContent = "Abhi koi online nahi hai";
+        sub.textContent = "Koi online nahi hai";
         return;
       }
       box.innerHTML = users.map(u => {
         const tag = u.role === "admin" ? " [Admin]" : "";
         return `<span class="badge" style="border-color:${u.color};"><strong style="color:${u.color};">${u.username}${tag}</strong> (Login: ${u.login_time})</span>`;
       }).join(" ");
+      sub.textContent = `Online: ${users.map(u => u.username).join(", ")}`;
     }
 
     function buildMessageElement(item) {
@@ -502,28 +1058,64 @@ DASHBOARD_HTML = """
       div.dataset.msgId = item.id;
 
       if (item.type === "system") {
-        div.className = "msg sys";
-        div.textContent = `[${item.time}] ${item.text}`;
+        div.className = "sys-wrap";
+        div.textContent = `${item.text} • ${item.time}`;
         return div;
       }
 
-      div.className = "msg";
       const sender = item.sender || "Unknown";
-      const color = item.color || "#111";
+      const isMine = sender === currentUser;
+      const color = item.color || "#111b21";
 
-      const top = document.createElement("div");
-      top.className = "msg-top";
+      div.className = `bubble-row ${isMine ? "outgoing" : "incoming"}`;
 
-      const left = document.createElement("span");
-      const editedTag = item.edited ? ' <em class="muted">(edited)</em>' : "";
-      left.innerHTML = `[${item.time}] <strong style="color:${color};">${sender}:</strong> ${editedTag}`;
+      const bubble = document.createElement("div");
+      bubble.className = "bubble";
 
-      const bodySpan = document.createElement("span");
-      bodySpan.className = "msg-body";
-      bodySpan.textContent = " " + item.text;
-      left.appendChild(bodySpan);
-      top.appendChild(left);
-      div.appendChild(top);
+      if (!isMine) {
+        const nameEl = document.createElement("span");
+        nameEl.className = "sender-name";
+        nameEl.style.color = color;
+        nameEl.textContent = sender;
+        bubble.appendChild(nameEl);
+      }
+
+      const metaSpan = document.createElement("span");
+      metaSpan.className = "meta-inline";
+      const edText = item.edited ? "edited • " : "";
+      const tickHtml = isMine ? '<span class="wa-ticks">✓✓</span>' : "";
+      metaSpan.innerHTML = `${edText}${item.time} ${tickHtml}`;
+      bubble.appendChild(metaSpan);
+
+      if (item.text) {
+        const bodySpan = document.createElement("span");
+        bodySpan.className = "msg-content";
+        bodySpan.textContent = item.text;
+        bubble.appendChild(bodySpan);
+      }
+
+      if (item.media_url) {
+        const mw = document.createElement("div");
+        mw.className = "media-wrap";
+        if (item.media_kind === "image") {
+          const img = document.createElement("img");
+          img.src = item.media_url;
+          img.className = "chat-img";
+          img.alt = "Photo (click karke bada dekhein)";
+          img.title = "Bada dekhne ke liye click karein";
+          img.onclick = () => openPhotoModal(item.media_url);
+          mw.appendChild(img);
+        } else if (item.media_kind === "video") {
+          const vid = document.createElement("video");
+          vid.src = item.media_url;
+          vid.className = "chat-vid";
+          vid.controls = true;
+          mw.appendChild(vid);
+        }
+        bubble.appendChild(mw);
+      }
+
+      div.appendChild(bubble);
 
       const actions = document.createElement("div");
       actions.className = "msg-actions";
@@ -536,8 +1128,6 @@ DASHBOARD_HTML = """
         actions.appendChild(rBtn);
       });
 
-      const activeReacts = document.createElement("span");
-      activeReacts.className = "msg-reactions";
       const rx = item.reactions || {};
       Object.entries(rx).forEach(([emoji, users]) => {
         if (Array.isArray(users) && users.length > 0) {
@@ -546,12 +1136,11 @@ DASHBOARD_HTML = """
           pill.title = users.join(", ");
           pill.textContent = `${emoji} ${users.length}`;
           pill.onclick = () => socket.emit("toggle_reaction", { id: item.id, emoji });
-          activeReacts.appendChild(pill);
+          actions.appendChild(pill);
         }
       });
-      actions.appendChild(activeReacts);
 
-      if (sender === currentUser && !isChatLocked) {
+      if (isMine && !isChatLocked && item.text) {
         const editBtn = document.createElement("button");
         editBtn.className = "mini-btn";
         editBtn.textContent = "Edit";
@@ -584,9 +1173,12 @@ DASHBOARD_HTML = """
 
       if (shouldStick) {
         scrollToBottom(true);
-      } else if (item.type === "chat" && item.sender !== currentUser) {
-        unreadCount += 1;
-        updateUnreadUI();
+      } else {
+        updateScrollFab();
+        if (item.type === "chat" && item.sender !== currentUser) {
+          unreadCount += 1;
+          updateUnreadUI();
+        }
       }
     }
 
@@ -598,14 +1190,18 @@ DASHBOARD_HTML = """
 
       const canSend = !isChatLocked || currentRole === "admin";
       document.getElementById("msgInput").disabled = !canSend;
+      document.getElementById("mediaInput").disabled = !canSend;
       document.getElementById("sendBtn").disabled = !canSend;
+      if (!canSend) clearSelectedMedia();
     }
 
     socket.on("init_state", (data) => {
       currentUser = data.current_user || "";
       currentRole = data.role || "user";
       document.getElementById("meInfo").textContent =
-        `Aap logged in hain: ${currentUser} (${currentRole.toUpperCase()})`;
+        `${currentUser} (${currentRole.toUpperCase()})`;
+      document.getElementById("waRoomAvatar").textContent =
+        (currentUser || "C").charAt(0).toUpperCase();
 
       if (currentRole === "admin") {
         document.getElementById("adminLinkControls").style.display = "block";
@@ -679,13 +1275,43 @@ DASHBOARD_HTML = """
       socket.emit("clear_chat");
     }
 
-    function sendMessage() {
+    async function sendMessage() {
       const input = document.getElementById("msgInput");
+      const fileInput = document.getElementById("mediaInput");
+      const statusEl = document.getElementById("uploadStatus");
       if (input.disabled) return;
+
       const text = input.value.trim();
-      if (!text) return;
-      socket.emit("send_message", { text });
+      const file = fileInput.files && fileInput.files[0];
+
+      if (!text && !file) return;
+
+      let mediaUrl = null;
+      let mediaKind = null;
+
+      if (file) {
+        statusEl.textContent = "Upload ho raha hai...";
+        const formData = new FormData();
+        formData.append("file", file);
+        try {
+          const res = await fetch("/upload", { method: "POST", body: formData });
+          const out = await res.json();
+          if (!res.ok || !out.ok) {
+            statusEl.textContent = out.error || "Upload fail hua";
+            return;
+          }
+          mediaUrl = out.url;
+          mediaKind = out.kind;
+          statusEl.textContent = "";
+        } catch (e) {
+          statusEl.textContent = "Network error while uploading";
+          return;
+        }
+      }
+
+      socket.emit("send_message", { text, media_url: mediaUrl, media_kind: mediaKind });
       input.value = "";
+      clearSelectedMedia();
       socket.emit("typing", { is_typing: false });
     }
 
@@ -752,6 +1378,41 @@ def logout():
     return redirect("/")
 
 
+@app.route("/upload", methods=["POST"])
+def upload_media():
+    if not is_logged_in():
+        return {"ok": False, "error": "Unauthorized"}, 401
+    if chat_locked and not is_admin():
+        return {"ok": False, "error": "Chat locked"}, 403
+
+    file = request.files.get("file")
+    if not file or not file.filename:
+        return {"ok": False, "error": "Koi file nahi chuni gayi"}, 400
+
+    safe_name = secure_filename(file.filename)
+    ext = safe_name.rsplit(".", 1)[-1].lower() if "." in safe_name else ""
+
+    if ext in ALLOWED_IMAGE_EXTS:
+        kind = "image"
+    elif ext in ALLOWED_VIDEO_EXTS:
+        kind = "video"
+    else:
+        return {"ok": False, "error": "Sirf photo (png, jpg, gif, webp) ya video (mp4, webm, mov) allowed hai"}, 400
+
+    stored_name = f"{uuid.uuid4().hex}.{ext}"
+    save_path = os.path.join(UPLOAD_FOLDER, stored_name)
+    file.save(save_path)
+    return {"ok": True, "url": f"/uploads/{stored_name}", "kind": kind}
+
+
+@app.route("/uploads/<path:filename>")
+def serve_upload(filename):
+    if not is_logged_in():
+        return "Forbidden", 403
+    safe_name = os.path.basename(filename)
+    return send_from_directory(UPLOAD_FOLDER, safe_name)
+
+
 @app.route("/export/json")
 def export_json():
     if not is_admin():
@@ -783,7 +1444,8 @@ def export_txt():
             buf.write(f"[{m['time']}] * {m['text']}\n")
         else:
             ed = " (edited)" if m.get("edited") else ""
-            buf.write(f"[{m['time']}] {m.get('sender')}{ed}: {m['text']}\n")
+            media_note = f" [Media: {m.get('media_url')}]" if m.get("media_url") else ""
+            buf.write(f"[{m['time']}] {m.get('sender')}{ed}: {m['text']}{media_note}\n")
     return Response(
         buf.getvalue(),
         mimetype="text/plain; charset=utf-8",
@@ -868,11 +1530,25 @@ def handle_send_message(data):
         return
     if chat_locked and not is_admin():
         return
-    text = ((data or {}).get("text") or "").strip()
-    if not text:
+    payload = data or {}
+    text = (payload.get("text") or "").strip()
+    media_url = (payload.get("media_url") or "").strip() or None
+    media_kind = (payload.get("media_kind") or "").strip() or None
+
+    if media_url and not media_url.startswith("/uploads/"):
         return
+    if not text and not media_url:
+        return
+
     sender = current_username()
-    item = insert_message("chat", text, sender=sender, color=color_for_user(sender))
+    item = insert_message(
+        "chat",
+        text,
+        sender=sender,
+        color=color_for_user(sender),
+        media_url=media_url,
+        media_kind=media_kind,
+    )
     emit("new_message", item, broadcast=True)
 
 
@@ -957,9 +1633,12 @@ def handle_delete_message(data):
     if msg_id is None:
         return
     conn = get_db()
+    row = conn.execute("SELECT media_url FROM messages WHERE id = ?", (msg_id,)).fetchone()
     conn.execute("DELETE FROM messages WHERE id = ?", (msg_id,))
     conn.commit()
     conn.close()
+    if row and row["media_url"]:
+        delete_media_file_if_exists(row["media_url"])
     emit("message_deleted", {"id": msg_id}, broadcast=True)
 
 
@@ -968,9 +1647,12 @@ def handle_clear_chat():
     if not is_admin():
         return
     conn = get_db()
+    rows = conn.execute("SELECT media_url FROM messages WHERE media_url IS NOT NULL").fetchall()
     conn.execute("DELETE FROM messages")
     conn.commit()
     conn.close()
+    for r in rows:
+        delete_media_file_if_exists(r["media_url"])
     emit("chat_cleared", broadcast=True)
     push_system_message(f"{current_username()} ne chat clear kar di.")
 
