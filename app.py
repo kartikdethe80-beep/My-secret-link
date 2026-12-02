@@ -3,18 +3,21 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import secrets
 import sqlite3
 import time
 import uuid
 from datetime import datetime
-from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet, InvalidToken
-from flask import Flask, Response, abort, redirect, request, send_from_directory, session
+from flask import Flask, Response, abort, jsonify, redirect, request, send_from_directory, session
 from flask_socketio import SocketIO, disconnect, emit
 from werkzeug.utils import secure_filename
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("secret_link")
 
 app = Flask(__name__)
 
@@ -24,7 +27,7 @@ app.secret_key = SECRET_KEY
 
 
 def _build_fernet():
-    raw_key = os.environ.get("ENCRYPTION_KEY", "").strip()
+    raw_key = (os.environ.get("ENCRYPTION_KEY") or "").strip()
     if raw_key:
         try:
             return Fernet(raw_key.encode("utf-8"))
@@ -45,18 +48,23 @@ if os.environ.get("FLASK_ENV") == "production" or os.environ.get("RENDER"):
     app.config["SESSION_COOKIE_SECURE"] = True
 
 DEFAULT_USER_PASSWORD = os.environ.get("APP_PASSWORD") or secrets.token_urlsafe(14)
-ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "Admin")
+ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME") or "Admin"
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD") or secrets.token_urlsafe(16)
 
 CUSTOM_USER_PASSWORDS = {}
 if os.environ.get("CUSTOM_USERS_JSON"):
     try:
-        CUSTOM_USER_PASSWORDS = json.loads(os.environ["CUSTOM_USERS_JSON"])
-    except Exception:
+        parsed_users = json.loads(os.environ["CUSTOM_USERS_JSON"])
+        if isinstance(parsed_users, dict):
+            CUSTOM_USER_PASSWORDS = {
+                str(k): str(v) for k, v in parsed_users.items() if isinstance(k, str) and v is not None
+            }
+    except Exception as exc:
+        logger.warning("Invalid CUSTOM_USERS_JSON ignored: %s", exc)
         CUSTOM_USER_PASSWORDS = {}
 
-DB_FILE = os.environ.get("DB_FILE", "secret_link.db")
-UPLOAD_FOLDER = os.environ.get("UPLOAD_FOLDER", "uploads")
+DB_FILE = os.environ.get("DB_FILE") or "secret_link.db"
+UPLOAD_FOLDER = os.environ.get("UPLOAD_FOLDER") or "uploads"
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
 ALLOWED_IMAGE_EXTS = {"png", "jpg", "jpeg", "gif", "webp"}
@@ -66,7 +74,7 @@ MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_SECONDS = 180
 MAX_MESSAGE_LEN = 2000
 
-ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
+ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN") or "*"
 socketio = SocketIO(app, async_mode="threading", cors_allowed_origins=ALLOWED_ORIGIN)
 
 online_users = {}
@@ -84,12 +92,14 @@ def encrypt_text(plain: str) -> str:
 def decrypt_text(stored: str) -> str:
     if not stored:
         return ""
-    if not stored.startswith("enc:"):
-        return stored
+    if not str(stored).startswith("enc:"):
+        return str(stored)
     try:
-        return cipher.decrypt(stored[4:].encode("utf-8")).decode("utf-8")
+        return cipher.decrypt(str(stored)[4:].encode("utf-8")).decode("utf-8")
     except InvalidToken:
         return "[Encrypted Data - Key Mismatch]"
+    except Exception:
+        return ""
 
 
 @app.after_request
@@ -109,6 +119,14 @@ def apply_security_headers(resp):
         "base-uri 'self';"
     )
     return resp
+
+
+@app.errorhandler(500)
+def handle_500(err):
+    logger.exception("Unhandled 500 error: %s", err)
+    if request.path.startswith("/upload") or request.path.startswith("/export"):
+        return jsonify({"ok": False, "error": "Server error occurred"}), 500
+    return render_login_page("Server mein temporary error aayi hai. Kripya page refresh karke dobara try karein."), 500
 
 
 def get_csrf_token() -> str:
@@ -160,7 +178,7 @@ def now_str():
 
 
 def get_db():
-    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+    conn = sqlite3.connect(DB_FILE, check_same_thread=False, timeout=15)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -214,7 +232,10 @@ def init_db():
     conn.close()
 
 
-init_db()
+try:
+    init_db()
+except Exception as exc:
+    logger.exception("Database init failed: %s", exc)
 
 
 def get_kv(key, default=""):
@@ -1279,6 +1300,11 @@ DASHBOARD_HTML = """
 """
 
 
+@app.route("/health")
+def health_check():
+    return jsonify({"status": "ok"}), 200
+
+
 @app.route("/", methods=["GET", "POST"])
 def home():
     client_ip = get_client_ip()
@@ -1287,7 +1313,7 @@ def home():
             return render_login_page("Security token expire ho gaya. Page refresh karke dobara try karein."), 400
 
         username = (request.form.get("username") or "").strip()
-        password = request.form.get("pass") or ""
+        password = (request.form.get("pass") or "").strip()
         lock_key = f"{client_ip}:{username.lower()}"
 
         rem = check_lockout(lock_key)
