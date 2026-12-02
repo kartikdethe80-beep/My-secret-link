@@ -11,7 +11,7 @@ from flask_socketio import SocketIO, emit, disconnect
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "change-this-secret-key")
 
-DEFAULT_USER_PASSWORD = os.environ.get("APP_PASSWORD", "1234")
+DEFAULT_USER_PASSWORD = os.environ.get("APP_PASSWORD", "kartik@143#123")
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "Admin")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
 
