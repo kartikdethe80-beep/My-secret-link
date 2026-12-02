@@ -14,7 +14,7 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "change-this-secret-key")
 app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024  # अधिकतम 25 MB तक फोटो/वीडियो
 
-DEFAULT_USER_PASSWORD = os.environ.get("APP_PASSWORD", "1234")
+DEFAULT_USER_PASSWORD = os.environ.get("APP_PASSWORD", "kartik@143#123")
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "Admin")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
 
