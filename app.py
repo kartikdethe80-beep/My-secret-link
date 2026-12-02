@@ -14,7 +14,7 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "change-this-secret-key")
 app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024  # अधिकतम 25 MB तक फोटो/वीडियो
 
-DEFAULT_USER_PASSWORD = os.environ.get("APP_PASSWORD", "kartik@143#123")
+DEFAULT_USER_PASSWORD = os.environ.get("APP_PASSWORD", "kartikdethe143")
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "Admin")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
 
@@ -227,6 +227,18 @@ def color_for_user(username):
     return palette[int(digest, 16) % len(palette)]
 
 
+def active_password_for(username, role):
+    if role == "admin" or username == ADMIN_USERNAME:
+        return ADMIN_PASSWORD
+    return CUSTOM_USER_PASSWORDS.get(username, DEFAULT_USER_PASSWORD)
+
+
+def password_signature(username, role):
+    secret = active_password_for(username, role)
+    raw = f"{role}:{username}:{secret}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def current_username():
     return session.get("username")
 
@@ -235,12 +247,30 @@ def current_role():
     return session.get("role", "user")
 
 
-def is_admin():
-    return is_logged_in() and current_role() == "admin"
+def force_logout_current_session(reason="Password badal gaya hai, dobara login karein."):
+    username = session.get("username")
+    if username and username in online_users:
+        online_users.pop(username, None)
+        push_system_message(f"{username} ka password badalne par session logout ho gaya.")
+        socketio.emit("online_users_updated", {"online_users": serialize_online_users()})
+    session.clear()
+    socketio.emit("force_logout", {"reason": reason})
 
 
 def is_logged_in():
-    return bool(session.get("logged_in") and current_username())
+    if not (session.get("logged_in") and current_username()):
+        return False
+    uname = current_username()
+    role = current_role()
+    saved_sig = session.get("pwd_sig")
+    if saved_sig != password_signature(uname, role):
+        force_logout_current_session("Password badal gaya hai. Kripya naye password se login karein.")
+        return False
+    return True
+
+
+def is_admin():
+    return is_logged_in() and current_role() == "admin"
 
 
 def authenticate_user(username, password):
@@ -844,6 +874,11 @@ DASHBOARD_HTML = """
     let unreadCount = 0;
     let previewObjectUrl = null;
 
+    socket.on("force_logout", (data) => {
+      alert((data && data.reason) || "Password badal gaya hai, dobara login karein.");
+      window.location.href = "/";
+    });
+
     function applyTheme(dark) {
       document.body.classList.toggle("dark-mode", Boolean(dark));
       const btn = document.getElementById("themeBtn");
@@ -1072,7 +1107,6 @@ DASHBOARD_HTML = """
       const bubble = document.createElement("div");
       bubble.className = "bubble";
 
-      // Har message par bhejne wale user ka naam saaf dikhega
       const nameEl = document.createElement("span");
       nameEl.className = "sender-name";
       nameEl.style.color = color;
@@ -1350,6 +1384,7 @@ def home():
             session["logged_in"] = True
             session["username"] = username
             session["role"] = role
+            session["pwd_sig"] = password_signature(username, role)
             if username not in online_users:
                 online_users[username] = {
                     "login_time": now_str(),
