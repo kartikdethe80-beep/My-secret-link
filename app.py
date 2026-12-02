@@ -26,6 +26,12 @@ SECRET_KEY = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 app.secret_key = SECRET_KEY
 
 
+def _safe_compare_str(a: str, b: str) -> bool:
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
 def _build_fernet():
     raw_key = (os.environ.get("ENCRYPTION_KEY") or "").strip()
     if raw_key:
@@ -128,7 +134,7 @@ def verify_csrf_token(submitted: str) -> bool:
     expected = session.get("csrf_token") or ""
     if not expected or not submitted:
         return False
-    return hmac.compare_digest(expected, submitted)
+    return _safe_compare_str(expected, submitted)
 
 
 def detect_real_media_kind(file_storage, ext: str):
@@ -391,7 +397,7 @@ def is_logged_in():
         return False
     saved_sig = session.get("pwd_sig") or ""
     expected_sig = password_signature()
-    if not hmac.compare_digest(saved_sig, expected_sig):
+    if not _safe_compare_str(saved_sig, expected_sig):
         force_logout_current_session("Password badal gaya hai. Kripya naye password se login karein.")
         return False
     return True
@@ -406,7 +412,7 @@ def authenticate_user(username, password):
         return None
     if len(username) > 40 or len(password) > 128:
         return None
-    if hmac.compare_digest(password, ACCESS_PASSWORD):
+    if _safe_compare_str(password, ACCESS_PASSWORD):
         return "user"
     return None
 
